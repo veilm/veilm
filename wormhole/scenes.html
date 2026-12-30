@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Contribution tiles</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  canvas { width: min(100vw, 100vh * 720 / 611); aspect-ratio: 720 / 611; display: block; }
+</style>
+<canvas id="c"></canvas>
+<script src="export.js"></script>
+<script>
+// More looping animations made of contribution-graph tiles.
+//
+// Query parameters:
+//   scene   torus, knot, tunnel, globe, blackhole, cube, helix, jellyfish
+//           or skyline
+//   theme   light (default) or dark
+//   phase   freeze the loop at this point, 0..1
+//
+// Days without activity have no tile, so the far side shows through.
+// Coordinates: x right, y up, z towards the viewer.
+
+const query = new URLSearchParams(location.search);
+const THEME = query.get('theme') || 'light';
+// Levels 5 and 6 only shade the skyline's towers.
+const LEVELS = {
+  light: [null, '#9be9a8', '#40c463', '#30a14e', '#216e39', '#17502a', '#c9f5cf'],
+  dark: [null, '#0e4429', '#006d32', '#26a641', '#39d353', '#4be067', '#0b2f1d'],
+}[THEME];
+document.documentElement.style.background = THEME === 'dark' ? '#0d1117' : '#ffffff';
+const ASPECT = 720 / 611, FAR_ALPHA = 0.4, TAU = 2 * Math.PI;
+
+const { sin, cos, floor, hypot, min, max } = Math;
+const mod = (a, n) => ((a % n) + n) % n;
+const smooth = t => { t = min(1, max(0, t)); return t * t * (3 - 2 * t); };
+const add = (a, b, s = 1) => [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+const lerp = (a, b, t) => add(a, add(b, a, -1), t);
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = a => { const l = hypot(...a) || 1; return a.map(v => v / l); };
+const turnX = ([x, y, z], a) => [x, y * cos(a) - z * sin(a), y * sin(a) + z * cos(a)];
+const turnY = ([x, y, z], a) => [x * cos(a) + z * sin(a), y, -x * sin(a) + z * cos(a)];
+const turnZ = ([x, y, z], a) => [x * cos(a) - y * sin(a), x * sin(a) + y * cos(a), z];
+
+function random(...key) {
+  let h = 2166136261;
+  for (const k of key) { h = Math.imul(h ^ (k + 1013), 16777619); h ^= h >>> 13; }
+  h = Math.imul(h ^ h >>> 16, 0x5bd1e995);
+  return ((h ^ h >>> 15) >>> 0) / 2 ** 32;
+}
+const level = (...key) => {
+  const r = random(...key);
+  return r < 0.36 ? 0 : r < 0.58 ? 1 : r < 0.76 ? 2 : r < 0.90 ? 3 : 4;
+};
+
+// Tile covering [u-half, u+half] x [v-half, v+half] of a parametric surface.
+const patch = (surface, u, v, half) =>
+  [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => surface(u + a * half, v + b * half));
+
+// Each scene returns tiles as { corners, level } for a phase in 0..1.
+const scenes = {
+  // A donut that keeps rolling through its own hole while it turns.
+  // A third of a turn looks like a whole one because the pattern repeats.
+  torus: { seconds: 5.3, camera: 4.2, zoom: 0.68, draw(phase) {
+    const AROUND = 48, TUBE = 20, tiles = [];
+    const surface = (i, j) => {
+      const a = TAU * i / AROUND, b = TAU * j / TUBE + a;
+      const r = 0.43 * (1 + 0.16 * sin(3 * a - TAU * phase));
+      const p = [(1 + r * cos(b)) * cos(a), (1 + r * cos(b)) * sin(a), r * sin(b)];
+      return turnX(p, -0.95 + 0.14 * sin(TAU * phase));
+    };
+    for (let i = 0; i < AROUND; i++)
+      for (let j = 0; j < TUBE; j++) {
+        const l = level(i % 16, j % 10, 1);
+        if (l) tiles.push({ level: l, corners: patch(surface, i + 16 * phase, j + 10 * phase, 0.41) });
+      }
+    return tiles;
+  } },
+
+  // The graph as an endless seven-day-wide ribbon, sliding along a trefoil knot.
+  knot: { seconds: 5.3, camera: 4.5, zoom: 0.8, draw(phase) {
+    const LENGTH = 120, STEPS = 1200, SCALE = 1 / 3.1, tiles = [];
+    const curve = t => [(2 + cos(3 * t)) * cos(2 * t), (2 + cos(3 * t)) * sin(2 * t), sin(3 * t)];
+    if (!this.table) {      // arc length, so tiles keep their size
+      this.table = [0];
+      for (let k = 1; k <= STEPS; k++)
+        this.table.push(this.table[k - 1] + hypot(...add(curve(TAU * k / STEPS), curve(TAU * (k - 1) / STEPS), -1)));
+    }
+    const total = this.table[STEPS], size = total / LENGTH;
+    const timeAt = i => {
+      const s = mod(i / LENGTH, 1) * total;
+      let lo = 0, hi = STEPS;
+      while (hi - lo > 1) { const m = lo + hi >> 1; if (this.table[m] <= s) lo = m; else hi = m; }
+      return TAU * (lo + (s - this.table[lo]) / (this.table[hi] - this.table[lo])) / STEPS;
+    };
+    const surface = (i, day) => {
+      const t = timeAt(i), p = curve(t);
+      const along = unit(add(curve(t + 1e-3), curve(t - 1e-3), -1));
+      const outward = [cos(3 * t) * cos(2 * t), cos(3 * t) * sin(2 * t), sin(3 * t)];
+      const q = add(p, cross(outward, along), (day - 3) * size).map(v => v * SCALE);
+      return turnX(turnZ(q, TAU / 3 * phase), -0.6 + 0.2 * sin(TAU * phase));
+    };
+    for (let i = 0; i < LENGTH; i++)
+      for (let day = 0; day < 7; day++) {
+        const l = level(i % 20, day, 2);
+        if (l) tiles.push({ level: l, corners: patch(surface, i + 20 * phase, day, 0.41) });
+      }
+    return tiles;
+  } },
+
+  // Flying down the throat, which sways ahead of the viewer.
+  tunnel: { seconds: 5.3, camera: 0, zoom: 1.6, opaque: true, draw(phase) {
+    const AROUND = 18, PERIOD = 13, tiles = [];
+    const surface = (i, row) => {
+      const d = row * 0.37, a = TAU * i / AROUND + 0.16 * d + 0.35 * sin(TAU * phase);
+      const bend = 0.016 * d * d, way = TAU * phase + 0.22 * d;
+      return [cos(a) + bend * cos(way), sin(a) + bend * sin(way), -d];
+    };
+    for (let row = 2; row < 44; row++)
+      for (let i = 0; i < AROUND; i++) {
+        const l = level(row % PERIOD, i, 3), at = row - PERIOD * phase;
+        const half = 0.41 * smooth((at - 3) / 3) * smooth((31 - at) / 6);
+        if (l && half > 0.01) tiles.push({ level: l, corners: patch(surface, i, at, half) });
+      }
+    return tiles;
+  } },
+
+  // A year of contributions lifts off, becomes a planet, and settles again.
+  globe: { seconds: 9, camera: 4.5, zoom: 0.96, draw(phase) {
+    const WEEKS = 53, SIZE = 0.0435, COUNT = WEEKS * 7, tiles = [];
+    for (let week = 0; week < WEEKS; week++)
+      for (let day = 0; day < 7; day++) {
+        const l = level(week, day, 4);
+        if (!l) continue;
+        const k = week * 7 + day, late = 0.05 * week / WEEKS + 0.02 * random(k, 5);
+        const t = smooth((phase - 0.02 - late) / 0.14) * (1 - smooth((phase - 0.77 - late) / 0.14));
+
+        const flat = [(week - 26) * SIZE, (3 - day) * SIZE, 0];
+        const up = 1 - 2 * (k + 0.5) / COUNT, lon = k * 2.399963 + TAU * 1.2 * phase;
+        const ring = Math.sqrt(1 - up * up), tilt = p => turnZ(turnX(p, 0.35), 0.3);
+        const normal = tilt([ring * cos(lon), up, ring * sin(lon)]);
+        const east = tilt([-sin(lon), 0, cos(lon)]);
+
+        // Swing outwards on the way, instead of cutting straight across.
+        const arc = sin(Math.PI * t);
+        let center = lerp(flat, normal.map(v => v * 0.86), t);
+        center = turnY(center, arc * (1.1 + 0.8 * random(k, 6)));
+        center[1] += arc * 0.35 * (random(k, 7) - 0.5);
+
+        const face = unit(lerp([0, 0, 1], normal, t));
+        const side = unit(lerp([1, 0, 0], cross(normal, east).map(v => -v), t) );
+        const u = unit(add(side, face, -(side[0] * face[0] + side[1] * face[1] + side[2] * face[2])));
+        const v = cross(face, u), half = (0.41 * SIZE) * (1 - t) + 0.058 * t;
+        tiles.push({ level: l, corners: [[-1, -1], [1, -1], [1, 1], [-1, 1]]
+          .map(([a, b]) => add(add(center, u, a * half), v, b * half)) });
+      }
+    return tiles;
+  } },
+
+  // A disc orbiting a black hole. Its far side appears bent up and over the hole,
+  // using Beloborodov's approximation for light paths. Units: GM/c^2 = 1.
+  blackhole: { seconds: 5.3, camera: 1000, zoom: 1.13, opaque: true, draw(phase) {
+    const AROUND = 60, STEP = TAU / AROUND, INNER = 6, tiles = [];
+    // Tiles each ring advances per loop; also its pattern period, so all divide 60.
+    const ORBIT = [30, 30, 20, 20, 15, 15, 12, 12, 10, 10, 10, 10];
+    const tilt = 1.41 + 0.05 * sin(TAU * phase), size = INNER * Math.exp(STEP * ORBIT.length) + 1;
+    const screen = (x, y) => add(turnZ([x / size, y / size, 0], -0.2), [0, -0.14, 0]);
+    const surface = (i, ring) => {
+      const a = i * STEP, r = INNER * Math.exp(ring * STEP);
+      const towards = -Math.sin(tilt) * sin(a);          // cosine of angle to the viewer
+      const bent = 1 - (1 - towards) * (1 - 2 / r);
+      const b = r * Math.sqrt(max(0, 1 - bent * bent) / (1 - 2 / r));
+      const x = cos(a), y = sin(a) * cos(tilt), l = hypot(x, y);
+      return screen(b * x / l, b * y / l);
+    };
+    ORBIT.forEach((step, ring) => {
+      for (let i = 0; i < AROUND; i++) {
+        const l = level(i % step, ring, 8), at = i + step * phase;
+        if (l) tiles.push({ level: l, depth: sin(at * STEP) * (ring + 10), corners: patch(surface, at, ring, 0.41) });
+      }
+    });
+    // Light that circled the hole before escaping.
+    const glow = (i, w) => screen((5.2 + 0.3 * w) * cos(i * TAU / 72), (5.2 + 0.3 * w) * sin(i * TAU / 72));
+    for (let i = 0; i < 72; i++)
+      tiles.push({ level: 1 + floor(4 * random(i % 12, 9)), depth: 0, corners: patch(glow, i + 12 * phase, 0, 0.4) });
+    return tiles;
+  } },
+
+  // A 5x5x5 puzzle cube that scrambles itself and then undoes it.
+  cube: { seconds: 8, camera: 11, zoom: 0.208, draw(phase) {
+    const SCRAMBLE = [[1, [1, 0, -1, 0, 1]], [0, [0, 1, 1, 0, -1]], [2, [-1, 0, 1, 0, 1]], [1, [0, -1, 0, 1, 1]]];
+    const moves = [...SCRAMBLE, ...SCRAMBLE.map(([axis, d]) => [axis, d.map(v => -v)]).reverse()];
+    const turns = [turnX, turnY, turnZ], at = phase * moves.length, tiles = [];
+    for (let axis = 0; axis < 3; axis++)
+      for (const side of [-1, 1])
+        for (let i = -2; i <= 2; i++)
+          for (let j = -2; j <= 2; j++) {
+            const l = level(axis * 2 + side, i, j, 10);
+            if (!l) continue;
+            const place = (depth, a, b) => { const p = [0, 0, 0]; p[axis] = depth; p[(axis + 1) % 3] = a; p[(axis + 2) % 3] = b; return p; };
+            let cubie = place(2 * side, i, j);
+            let corners = patch((a, b) => place(2.5 * side, a, b), i, j, 0.43);
+            if (side < 0) corners.reverse();
+            for (let m = 0; m < at; m++) {
+              const [around, layers] = moves[m], direction = layers[Math.round(cubie[around]) + 2];
+              if (!direction) continue;
+              const angle = direction * TAU / 4 * smooth((at - m) / 0.85);
+              corners = corners.map(p => turns[around](p, angle));
+              cubie = turns[around](cubie, angle);
+            }
+            tiles.push({ level: l, corners: corners.map(p => turnX(turnY(p, TAU * phase + 0.6), 0.55 + 0.12 * sin(TAU * phase))) });
+          }
+    return tiles;
+  } },
+
+  // DNA: two ribbons with rungs, turning about a leaning axis.
+  helix: { seconds: 5.3, camera: 5, zoom: 0.86, draw(phase) {
+    const COUNT = 76, PER_TURN = 38, RADIUS = 0.44, LENGTH = 2.8, tiles = [];
+    const place = p => turnX(turnZ(p, -0.95), 0.25);
+    const spin = i => TAU * i / PER_TURN + TAU * phase;
+    const rise = i => (i / COUNT - 0.5) * LENGTH;
+    const fade = i => smooth(i / 8) * smooth((COUNT - i) / 8);
+    for (let strand = 0; strand < 2; strand++)
+      for (let i = 0; i < COUNT; i++)
+        for (let row = -1; row <= 1; row++) {
+          const l = level(i, row, strand, 11), half = 0.42 * fade(i);
+          if (!l || half < 0.02) continue;
+          const surface = (row, i) => {
+            const a = spin(i) + strand * 2.5;
+            return place([RADIUS * cos(a), rise(i) + row * 0.088, -RADIUS * sin(a)]);
+          };
+          tiles.push({ level: l, corners: patch(surface, row, i, half).reverse() });
+        }
+    for (let i = 3; i < COUNT; i += 4)
+      for (let k = 0; k < 8; k++) {
+        const a = spin(i), b = a + 2.5, half = 0.36 * fade(i);
+        if (half < 0.02) continue;
+        const surface = (k, w) => {
+          const t = (k + 1) / 9, x = cos(a) * (1 - t) + cos(b) * t, z = sin(a) * (1 - t) + sin(b) * t;
+          return place([RADIUS * x, rise(i) + w * 0.07, -RADIUS * z]);
+        };
+        tiles.push({ level: k < 4 ? 1 + (i >> 2) % 2 : 3 + (i >> 2) % 2, front: true, corners: patch(surface, k, 0, half) });
+      }
+    return tiles;
+  } },
+
+  // A jellyfish, pulsing twice per loop.
+  jellyfish: { seconds: 5.3, camera: 4.5, zoom: 0.94, draw(phase) {
+    const AROUND = 36, ROWS = 10, ARMS = 12, beat = 2 * TAU * phase, tiles = [];
+    const squeeze = lag => (0.5 - 0.5 * cos(beat - lag)) ** 1.5;
+    const place = ([x, y, z]) =>
+      add(turnZ(turnX(turnY([x, y, z], TAU / 3 * phase), 0.38), 0.22), [0.06, 0.30 + 0.07 * sin(beat - 0.6), 0]);
+    const bell = (i, row) => {
+      const u = (row + 0.7) / ROWS, a = TAU * i / AROUND, s = squeeze(1.2 * u);
+      const r = 0.66 * (1 - 0.34 * s * u) * sin(1.85 * u);
+      return [r * cos(a), 0.52 * (1 + 0.2 * s) * cos(1.85 * u), -r * sin(a)];
+    };
+    for (let row = 0; row < ROWS; row++)
+      for (let i = 0; i < AROUND; i++) {
+        const l = level(i % 12, row, 12);
+        if (l) tiles.push({ level: l, corners: patch((i, row) => place(bell(i, row)), i, row, 0.41) });
+      }
+    for (let arm = 0; arm < ARMS; arm++) {
+      const inner = arm % 2, count = inner ? 13 : 19, a = TAU * (arm + 0.5) / ARMS;
+      const rim = bell(a / TAU * AROUND, ROWS - 0.7);
+      const point = j => {
+        const s = j / count, r = hypot(rim[0], rim[2]) * (inner ? 0.35 : 0.93) + 0.12 * s * sin(5.5 * s - beat + arm % 4);
+        const sway = 0.2 * s * sin(5 * s - beat + 1.3 * (arm % 4));
+        return place([r * cos(a) - sway * sin(a), rim[1] + (inner ? 0.12 : -0.02) - 0.062 * j, -(r * sin(a) + sway * cos(a))]);
+      };
+      // Flat towards the viewer, so that they never turn into thin lines.
+      const surface = (w, j) => {
+        const across = unit(cross(add(point(j + 0.1), point(j - 0.1), -1), [0, 0, 1]));
+        return add(point(j), across, -w * (inner ? 0.085 : 0.06) * (1 - 0.55 * j / count));
+      };
+      const behind = place([cos(a), 0, -sin(a)])[2] < place([0, 0, 0])[2];
+      for (let j = 0; j < count; j++) {
+        const l = level(arm % 4, j, 13), corners = patch(surface, 0, j + 0.6, 0.41);
+        if (l) tiles.push({ level: l, corners: behind ? corners : corners.reverse() });
+      }
+    }
+    return tiles;
+  } },
+
+  // Contributions as towers, with a ripple running out from the middle.
+  skyline: { seconds: 5.3, camera: 7, zoom: 0.88, solid: true, draw(phase) {
+    const SIDE = 15, SIZE = 1.62 / SIDE, tiles = [];
+    const place = p => turnX(turnY(p, TAU / 8 + 0.22 * sin(TAU * phase)), 0.62);
+    for (let i = 0; i < SIDE; i++)
+      for (let j = 0; j < SIDE; j++) {
+        const l = level(i, j, 14);
+        if (!l) continue;
+        const x = (i - (SIDE - 1) / 2) * SIZE, z = (j - (SIDE - 1) / 2) * SIZE, h = 0.41 * SIZE;
+        const wave = 0.5 + 0.5 * sin(5.2 * hypot(x, z) - 2 * TAU * phase);
+        const low = -0.22, top = low + 0.04 + (0.05 + 0.085 * l) * (0.25 + 1.05 * wave ** 2);
+        const depth = -place([x, 0, z])[2];
+        const box = [[-1, 1], [1, 1], [1, -1], [-1, -1]].map(([a, b]) => [x + a * h, z + b * h]);
+        tiles.push({ level: l > 1 ? l - 1 : 6, depth, corners: box.map(([a, b]) => place([a, top, b])) });
+        box.forEach(([a, b], k) => {
+          const [c, d] = box[(k + 1) % 4];
+          tiles.push({ level: l + k % 2, depth: depth + 1e-4, round: 0.04,
+            corners: [[a, low, b], [c, low, d], [c, top, d], [a, top, b]].map(place) });
+        });
+      }
+    return tiles;
+  } },
+};
+
+const scene = scenes[query.get('scene') || 'torus'];
+if (!scene) throw new Error('Unknown scene');
+
+const canvas = document.getElementById('c');
+const context = canvas.getContext('2d', { willReadFrequently: query.has('export') });
+
+function draw(phase, width) {
+  const height = Math.round(width / ASPECT);
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+  context.clearRect(0, 0, width, height);
+  const focal = scene.zoom * height / 2 * (scene.camera || 1);
+
+  const tiles = scene.draw(mod(phase, 1));
+  for (const tile of tiles) tile.depth ??= tile.corners.reduce((s, p) => s + hypot(p[0], p[1], scene.camera - p[2]), 0);
+  tiles.sort((a, b) => b.depth - a.depth);
+
+  for (const { corners, level, front, round = 0.2 } of tiles) {
+    const p = corners.map(([x, y, z]) => {
+      const s = focal / (scene.camera - z);
+      return [width / 2 + x * s, height / 2 - y * s];
+    });
+    const area = p.reduce((s, a, i) => { const b = p[(i + 1) % 4]; return s + a[0] * b[1] - b[0] * a[1]; }, 0);
+    if (scene.solid && area > 0) continue;
+    context.globalAlpha = area > 0 && !front && !scene.opaque ? FAR_ALPHA : 1;
+    context.fillStyle = LEVELS[level];
+    context.beginPath();
+    p.forEach((a, i) => {   // rounded corners
+      const before = p[(i + 3) % 4], after = p[(i + 1) % 4], r = round;
+      const from = a.map((v, c) => v + (before[c] - v) * r), to = a.map((v, c) => v + (after[c] - v) * r);
+      if (i) context.lineTo(...from); else context.moveTo(...from);
+      context.quadraticCurveTo(...a, ...to);
+    });
+    context.fill();
+  }
+}
+
+// ---------- export, used by render.js ----------
+
+const colors = LEVELS.slice(1).map(h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)));
+const palette = [...colors, ...colors.flatMap(a => colors.map(b => lerp(b, a, FAR_ALPHA).map(Math.round)))];
+
+window.exportFrame = (phase, width) => {
+  const scale = 2, full = width * scale;
+  draw(phase, full);
+  return packFrame({
+    pixels: context.getImageData(0, 0, full, canvas.height).data, premultiplied: false,
+    at: (x, y) => y * full + x, width, height: floor(canvas.height / scale), scale, palette,
+  });
+};
+
+const frozen = query.get('phase');
+if (!query.has('export')) (function tick(now) {
+  draw(frozen !== null ? +frozen : now / 1000 / scene.seconds, Math.round(canvas.clientWidth * devicePixelRatio));
+  requestAnimationFrame(tick);
+})(performance.now());
+</script>
+</html>

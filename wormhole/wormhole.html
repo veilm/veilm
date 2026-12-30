@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Wormhole</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  canvas { width: 100vmin; height: 100vmin; display: block; }
+</style>
+<canvas id="c"></canvas>
+<script src="export.js"></script>
+<script>
+// Two square sheets joined by a throat, drawn as a polar wireframe with hidden
+// lines removed. Per loop it turns 180 degrees while its height follows cos^2,
+// and the lower grid is wrung around the throat relative to the upper one.
+// The constants were measured from a reference video by extract-geometry.js.
+// World units: sheet half-side = 1, z up, y away from the viewer.
+
+//
+// Query parameters:
+//   style   wire     white wireframe, as in the video (default)
+//           filled   wireframe with contribution-graph colours in its cells
+//           cells    contribution-graph tiles only
+//           squares  the same on a square grid, stretched by the funnel
+//           flow     like cells, but the tiles travel through the throat
+//   theme   dark (default) or light
+//   empty   how tiles without activity look in the last three styles:
+//           none     no tile at all (default)
+//           pale     the theme's "no contributions" colour
+//           outline  a thin grey frame
+//   through how strongly the lower sheet shows through the upper one, 0..1
+//           (tile styles only, default 0.4)
+//   phase   freeze the loop at this point, 0..1
+// The canvas is transparent wherever nothing is drawn, and in the tile styles
+// the lower layers show through the gaps.
+
+const query = new URLSearchParams(location.search);
+const STYLE = query.get('style') || 'wire';
+const THEME = query.get('theme') || 'dark';
+const STYLES = ['wire', 'filled', 'cells', 'squares', 'flow'];
+if (!STYLES.includes(STYLE)) throw new Error(`Unknown style: ${STYLE}`);
+const EMPTY = ['pale', 'none', 'outline'].indexOf(query.get('empty') || 'none');
+if (EMPTY < 0) throw new Error('Unknown value for empty');
+const THROUGH = +(query.get('through') ?? 0.4);
+const HAS_LINES = STYLE === 'wire' || STYLE === 'filled';
+
+// GitHub's contribution colours, from no activity to most.
+const { page, ink, levels } = {
+  dark: { page: STYLE === 'wire' ? '#000000' : '#0d1117', ink: '#ffffff',
+          levels: ['#161b22', '#0e4429', '#006d32', '#26a641', '#39d353'] },
+  light: { page: '#ffffff', ink: '#1f2328',
+           levels: ['#ebedf0', '#9be9a8', '#40c463', '#30a14e', '#216e39'] },
+}[THEME];
+if (EMPTY === 2) levels[0] = '#8c959f';
+document.documentElement.style.background = page;
+const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+
+const FLOW_ROWS = 16;            // rows travelled per loop, also the pattern's period
+const SQUARES = 17;              // tiles along each sheet side; odd, so one tile forms the throat
+
+const LOOP_SECONDS = 160 / 30;
+const LINE_WIDTH = 1.1;          // in units of 1/700 of the canvas
+const HEIGHT = 0.7845;           // half the distance between the sheets
+const CAMERA = { pitch: 30.566 * Math.PI / 180, dist: 6.3853, focal: 1374.3 / 350, shiftY: 22.33 / 350 };
+
+const MERIDIANS = 32;
+const SUBDIV = 4;                // extra smoothness between rings
+// Upper half of the profile, one entry per ring: [radius, height / HEIGHT].
+const RINGS = [
+  [0.0118, 0], [0.0195, 0.11], [0.036, 0.22], [0.066, 0.33], [0.104, 0.435],
+  [0.145, 0.54], [0.189, 0.622], [0.244, 0.705], [0.305, 0.78], [0.385, 0.846],
+  [0.482, 0.913], [0.590, 0.959], [0.710, 0.984], [0.847, 0.995], [1.0196, 1],
+  [1.184, 1], [1.349, 1], [1.5, 1],   // the last one lies outside the corners
+];
+
+// How far the lower grid is rotated (degrees) when the whole thing is at `angle`.
+// The square borders do not take part, only the grid drawn inside them.
+const twistAt = angle =>
+  17.1 * Math.sin(2 * angle) - 2.125 * Math.sin(4 * angle) + 0.36 * Math.sin(6 * angle);
+
+// ---------- geometry ----------
+
+// Monotone cubic through the rings, so the funnel is smooth and never overshoots.
+function smoothProfile() {
+  const n = RINGS.length, out = [];
+  const tangent = (i, k) => {
+    if (i === 0) return k === 0 ? 0 : RINGS[1][k] - RINGS[0][k]; // waist is vertical
+    if (i === n - 1) return RINGS[i][k] - RINGS[i - 1][k];
+    const a = RINGS[i][k] - RINGS[i - 1][k], b = RINGS[i + 1][k] - RINGS[i][k];
+    return a * b <= 0 ? 0 : 2 * a * b / (a + b);
+  };
+  for (let i = 0; i < n - 1; i++)
+    for (let s = 0; s < SUBDIV; s++) {
+      const t = s / SUBDIV, t2 = t * t, t3 = t2 * t;
+      out.push([0, 1].map(k =>
+        (2 * t3 - 3 * t2 + 1) * RINGS[i][k] + (t3 - 2 * t2 + t) * tangent(i, k) +
+        (3 * t2 - 2 * t3) * RINGS[i + 1][k] + (t3 - t2) * tangent(i + 1, k)));
+    }
+  out.push(RINGS[n - 1]);
+  return out;
+}
+
+const profile = smoothProfile();
+const vertex = (i, m) => {
+  const a = m / MERIDIANS * 2 * Math.PI, [r, z] = profile[i];
+  return [r * Math.cos(a), r * Math.sin(a), z];
+};
+
+// The grid is a disc that overshoots the square; the fragment shader trims it.
+// Surface vertices also carry their (ring, meridian) position for the tiles.
+const triangles = [], gridLines = [], borderLines = [];
+for (let i = 0; i < profile.length; i++)
+  for (let m = 0; m < MERIDIANS; m++) {
+    const a = vertex(i, m), b = vertex(i, m + 1);
+    if (i % SUBDIV === 0) gridLines.push(...a, ...b);
+    if (i === profile.length - 1) continue;
+    const c = vertex(i + 1, m), d = vertex(i + 1, m + 1);
+    gridLines.push(...a, ...c);
+    const cell = (v, di, dm) => [...v, (i + di) / SUBDIV, m + dm, 0];
+    triangles.push(...cell(a, 0, 0), ...cell(c, 1, 0), ...cell(d, 1, 1),
+                   ...cell(a, 0, 0), ...cell(d, 1, 1), ...cell(b, 0, 1));
+  }
+const corners = [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]];
+corners.forEach((p, i) => borderLines.push(...p, ...corners[(i + 1) % 4]));
+
+// ---------- rendering ----------
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: true });
+if (!gl) throw new Error('This page needs WebGL2');
+
+const PROJECT = `#version 300 es
+  uniform float angle, height, twist;
+  uniform float side;            // +1 for the upper half, -1 for the lower
+  out vec2 sheet;                // position on the square, before turning
+  vec3 place(vec3 p) {
+    // The twist builds up inside the throat: none above it, all of it below.
+    float t = twist * (0.5 - 0.5 * tanh(3.0 * side * p.z));
+    float c = cos(t), s = sin(t);
+    return vec3(p.x * c - p.y * s, p.x * s + p.y * c, p.z * side);
+  }
+  vec4 project(vec3 p) {
+    float c = cos(angle), s = sin(angle);
+    vec3 w = vec3(p.x * c - p.y * s, p.x * s + p.y * c, p.z * height);
+    float cp = ${Math.cos(CAMERA.pitch)}, sp = ${Math.sin(CAMERA.pitch)};
+    float d = ${CAMERA.dist} + w.y * cp - w.z * sp, up = w.y * sp + w.z * cp;
+    const float n = 4.0, f = 9.0;
+    return vec4(${CAMERA.focal} * w.x, ${CAMERA.focal} * up + ${CAMERA.shiftY} * d,
+                ((f + n) * d - 2.0 * f * n) / (f - n), d);
+  }`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  fs = `#version 300 es
+    precision highp float;
+    precision highp int;
+    in vec2 sheet; out vec4 o;
+    ${fs}`;
+  for (const [type, src] of [[gl.VERTEX_SHADER, PROJECT + vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return { p, u: name => gl.getUniformLocation(p, name) };
+}
+
+// The line styles hide what is behind the surface; the tile styles leave real
+// holes. Edges are hard there and get smoothed by drawing at a higher resolution.
+const surface = program(`
+  layout(location = 0) in vec3 a;
+  layout(location = 1) in vec3 b;
+  out vec2 grid;
+  void main() {
+    vec3 p = place(a);
+    sheet = p.xy;
+    grid = vec2(b.x * side, b.y);
+    gl_Position = project(p);
+  }`, `
+  in vec2 grid;
+  uniform int style, empty;
+  uniform float flow, side, fade;   // fade >= 0 dims what is behind the sheet
+  uniform vec3 levels[5];
+
+  uint hash(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v.z ^ (v.z >> 16u);
+  }
+
+  // The loop is only half a turn, so tiles on opposite sides must match.
+  int level(ivec2 id) {
+    if (style == 3) {
+      if (id == ivec2(${SQUARES >> 1})) return 4;
+      ivec2 other = ${SQUARES - 1} - id;
+      if (other.y < id.y || (other.y == id.y && other.x < id.x)) id = other;
+    } else {
+      id.y = id.y % ${MERIDIANS / 2};
+      if (style == 4) id.x = (id.x + 100 * ${FLOW_ROWS}) % ${FLOW_ROWS};
+    }
+    uint sheetId = style == 3 && side < 0.0 ? 1u : 0u;
+    float h = float(hash(uvec3(id + 64, 7u + sheetId)) & 0xffffu) / 65536.0;
+    return h < 0.36 ? 0 : h < 0.58 ? 1 : h < 0.76 ? 2 : h < 0.90 ? 3 : 4;
+  }
+
+  void main() {
+    if (max(abs(sheet.x), abs(sheet.y)) > 1.0) discard;
+    if (fade >= 0.0) { o = vec4(fade); return; }
+    if (style == 0) { o = vec4(0); return; }
+    if (style == 1) { o = vec4(levels[level(ivec2(floor(grid)))], 1.0); return; }
+
+    vec2 g = grid;
+    if (style == 3) g = (sheet * 0.5 + 0.5) * ${SQUARES}.0;
+    if (style == 4) g.x += flow;
+
+    // Distance to a rounded square, in tile units.
+    const float gap = 0.09, radius = 0.14;
+    vec2 e = abs(fract(g) - 0.5) - (0.5 - gap - radius);
+    float dist = length(max(e, 0.0)) + min(max(e.x, e.y), 0.0) - radius;
+    int l = level(ivec2(floor(g)));
+    if (dist > 0.0 || (l == 0 && (empty == 1 || (empty == 2 && dist < -0.05)))) discard;
+    o = vec4(levels[l], 1.0);
+  }`);
+
+// Each segment is a screen-space quad, since WebGL lines are stuck at 1px wide.
+const line = program(`
+  layout(location = 0) in vec3 a;
+  layout(location = 1) in vec3 b;
+  uniform float halfWidth;       // in NDC units
+  void main() {
+    vec3 pa = place(a), pb = place(b);
+    vec4 A = project(pa), B = project(pb);
+    vec2 d = B.xy / B.w - A.xy / A.w;
+    d = length(d) > 1e-7 ? normalize(d) : vec2(1, 0);
+    bool end = gl_VertexID > 1;
+    float edge = (gl_VertexID & 1) == 0 ? -1.0 : 1.0;
+    vec4 P = end ? B : A;
+    sheet = end ? pb.xy : pa.xy;
+    P.xy += (vec2(-d.y, d.x) * edge + d * (end ? 0.5 : -0.5)) * halfWidth * P.w;
+    gl_Position = P;
+  }`, `
+  uniform vec3 ink;
+  void main() {
+    if (max(abs(sheet.x), abs(sheet.y)) > 1.003) discard;
+    o = vec4(ink, 1.0);
+  }`);
+
+function vao(data, attributes, stride, divisor) {
+  const v = gl.createVertexArray();
+  gl.bindVertexArray(v);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  for (let i = 0; i < attributes; i++) {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, 3, gl.FLOAT, false, stride, i * 12);
+    gl.vertexAttribDivisor(i, divisor);
+  }
+  return v;
+}
+const surfaceVAO = vao(triangles, 2, 24, 0);
+const gridVAO = vao(gridLines, 2, 24, 1);
+const borderVAO = vao(borderLines, 2, 24, 1);
+
+gl.enable(gl.DEPTH_TEST);
+gl.depthFunc(gl.LEQUAL);
+gl.polygonOffset(2, 2);          // push the surface behind its own lines
+gl.clearColor(0, 0, 0, 0);
+
+function draw(phase, size) {
+  if (canvas.width !== size) canvas.width = canvas.height = size;
+  gl.viewport(0, 0, size, size);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+
+  const angle = phase * Math.PI;
+  const height = HEIGHT * Math.cos(angle) ** 2;
+  const twist = twistAt(angle) * Math.PI / 180;
+
+  const use = ({ p, u }, side) => {
+    gl.useProgram(p);
+    gl.uniform1f(u('angle'), angle);
+    gl.uniform1f(u('height'), height);
+    gl.uniform1f(u('twist'), twist);
+    gl.uniform1f(u('side'), side);
+  };
+
+  // The camera is always above the middle plane, so the upper half always covers
+  // the lower one. Painting in that order avoids z-fighting when they flatten.
+  for (const side of [-1, 1]) {
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+
+    use(surface, side);
+    gl.uniform1i(surface.u('style'), STYLES.indexOf(STYLE));
+    gl.uniform1i(surface.u('empty'), EMPTY);
+    gl.uniform1f(surface.u('flow'), phase * FLOW_ROWS);
+    gl.uniform3fv(surface.u('levels'), levels.flatMap(rgb));
+    gl.bindVertexArray(surfaceVAO);
+    const drawSurface = fade => {
+      gl.uniform1f(surface.u('fade'), fade);
+      gl.drawArrays(gl.TRIANGLES, 0, triangles.length / 6);
+    };
+    if (side > 0 && !HAS_LINES) {
+      // Dim the lower sheet, once per pixel: depth first, then the nearest layer.
+      gl.colorMask(false, false, false, false);
+      drawSurface(1);
+      gl.colorMask(true, true, true, true);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ZERO, gl.SRC_ALPHA);
+      gl.depthFunc(gl.EQUAL);
+      drawSurface(THROUGH);
+      gl.depthFunc(gl.LEQUAL);
+      gl.disable(gl.BLEND);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+    }
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    drawSurface(-1);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+
+    if (!HAS_LINES) continue;
+    use(line, side);
+    gl.uniform3fv(line.u('ink'), rgb(ink));
+    gl.uniform1f(line.u('halfWidth'), Math.max(LINE_WIDTH / 700, 1 / size));
+    gl.bindVertexArray(gridVAO);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, gridLines.length / 6);
+    gl.uniform1f(line.u('twist'), 0);
+    gl.bindVertexArray(borderVAO);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, borderLines.length / 6);
+  }
+}
+
+// ---------- export, used by render.js ----------
+
+// Returns one frame as a PNG data URL, `width` pixels wide and cropped to the
+// area the shape ever covers.
+const CROP = { x: 20 / 700, y: 78 / 700, w: 660 / 700, h: 560 / 700 };
+const EXPORT_SCALE = 3;
+const mixColor = (a, b, t) => a.map((v, i) => Math.round((v + (b[i] - v) * t) * 255));
+const blends = HAS_LINES ? [0, 0.25, 0.5, 0.75] : [0];
+const palette = levels.flatMap(l => blends.map(t => mixColor(rgb(l), rgb(ink), t)));
+if (HAS_LINES) palette.push(rgb(ink).map(v => v * 255));
+
+window.exportFrame = (phase, width) => {
+  const full = EXPORT_SCALE * Math.round(width / CROP.w);
+  draw(phase, full);
+  const pixels = new Uint8Array(full * full * 4);
+  gl.readPixels(0, 0, full, full, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  const x0 = Math.round(CROP.x * full), y0 = Math.round(CROP.y * full);
+  return packFrame({
+    pixels, premultiplied: true, palette, width, scale: EXPORT_SCALE,
+    height: Math.round(width * CROP.h / CROP.w),
+    at: (x, y) => (full - 1 - y0 - y) * full + x0 + x,   // rows run bottom-up
+  });
+};
+
+const frozen = query.get('phase');
+if (!query.has('export')) (function tick(now) {
+  const size = Math.max(1, Math.round(canvas.clientWidth * devicePixelRatio)) * (HAS_LINES ? 1 : 2);
+  draw(frozen !== null ? +frozen : (now / 1000 / LOOP_SECONDS) % 1, size);
+  requestAnimationFrame(tick);
+})(performance.now());
+</script>
+</html>

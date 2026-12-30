@@ -1,1 +1,3 @@
-<img src="img/wormhole-flow-light.webp" alt="Contribution graph tiles flowing through a rotating wormhole" width="500">
+<p align="center">
+  <img src="img/wormhole-glass.webp" alt="Contribution graph tiles in motion" width="500">
+</p>
